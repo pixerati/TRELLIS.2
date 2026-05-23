@@ -83,7 +83,12 @@ class DinoV3FeatureExtractor:
         hidden_states = self.model.embeddings(image, bool_masked_pos=None)
         position_embeddings = self.model.rope_embeddings(image)
 
-        for i, layer_module in enumerate(self.model.layer):
+        # transformers >= 5 nests the DINOv3 encoder layers under `.model`
+        # (DINOv3ViTModel.model is a DINOv3ViTEncoder holding the ModuleList);
+        # older versions exposed `.layer` directly. Support both.
+        layers = self.model.layer if hasattr(self.model, 'layer') \
+            else self.model.model.layer
+        for i, layer_module in enumerate(layers):
             hidden_states = layer_module(
                 hidden_states,
                 position_embeddings=position_embeddings,

@@ -205,3 +205,9 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# trellis2_serve: smoke-test outputs and runtime tmp dir
+trellis2_serve/smoke_test_*.glb
+trellis2_serve/smoke_test_*.fbx
+trellis2_serve/smoke_test_*.zip
+tmp/

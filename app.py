@@ -2,7 +2,7 @@ import gradio as gr
 
 import os
 os.environ['OPENCV_IO_ENABLE_OPENEXR'] = '1'
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "garbage_collection_threshold:0.8")  # WSL2-safe (patched by trellis2_serve)
 from datetime import datetime
 import shutil
 import cv2
@@ -305,7 +305,7 @@ def start_session(req: gr.Request):
     
 def end_session(req: gr.Request):
     user_dir = os.path.join(TMP_DIR, str(req.session_hash))
-    shutil.rmtree(user_dir)
+    shutil.rmtree(user_dir, ignore_errors=True)
 
 
 def preprocess_image(image: Image.Image) -> Image.Image:
@@ -469,25 +469,23 @@ def image_to_3d(
     return state, full_html
 
 
-def extract_glb(
-    state: dict,
-    decimation_target: int,
-    texture_size: int,
-    req: gr.Request,
-    progress=gr.Progress(track_tqdm=True),
-) -> Tuple[str, str]:
-    """
-    Extract a GLB file from the 3D model.
+# Single-entry cache of the most recent latent->mesh->GLB decode, so a repeat
+# extract (e.g. switching GLB<->FBX, or re-clicking Extract) with the same
+# generation and the same decimation/texture settings skips the costly decode.
+_extract_glb_cache = {'key': None, 'glb': None}
 
-    Args:
-        state (dict): The state of the generated 3D model.
-        decimation_target (int): The target face count for decimation.
-        texture_size (int): The texture resolution.
 
-    Returns:
-        str: The path to the extracted GLB file.
-    """
-    user_dir = os.path.join(TMP_DIR, str(req.session_hash))
+def _decode_to_glb(state, decimation_target, texture_size, user_dir):
+    """Decode latents into a GLB; reuse a cached GLB on an identical request."""
+    sf, co = state['shape_slat_feats'], state['coords']
+    key = ((sf.shape, co.shape, int(state['res']),
+            float(sf.sum()), float(co.sum())),
+           int(decimation_target), int(texture_size))
+    prev = _extract_glb_cache.get('glb')
+    if _extract_glb_cache.get('key') == key and prev and os.path.exists(prev):
+        print('[extract] reusing cached GLB (same generation + settings)',
+              flush=True)
+        return prev
     shape_slat, tex_slat, res = unpack_state(state)
     mesh = pipeline.decode_latent(shape_slat, tex_slat, res)[0]
     glb = o_voxel.postprocess.to_glb(
@@ -511,7 +509,69 @@ def extract_glb(
     glb_path = os.path.join(user_dir, f'sample_{timestamp}.glb')
     glb.export(glb_path, extension_webp=True)
     torch.cuda.empty_cache()
-    return glb_path, glb_path
+    _extract_glb_cache['key'] = key
+    _extract_glb_cache['glb'] = glb_path
+    return glb_path
+
+
+def extract_glb(
+    state: dict,
+    decimation_target: int,
+    texture_size: int,
+    export_format: str,
+    fbx_embed: bool,
+    req: gr.Request,
+    progress=gr.Progress(track_tqdm=True),
+) -> Tuple[str, str]:
+    """
+    Extract a GLB file from the 3D model.
+
+    Args:
+        state (dict): The state of the generated 3D model.
+        decimation_target (int): The target face count for decimation.
+        texture_size (int): The texture resolution.
+
+    Returns:
+        str: The path to the extracted GLB file.
+    """
+    user_dir = os.path.join(TMP_DIR, str(req.session_hash))
+    glb_path = _decode_to_glb(state, decimation_target, texture_size, user_dir)
+    download_path = glb_path
+    if str(export_format).upper() == "FBX":
+        try:
+            from fbx_export import convert_glb_to_fbx
+            download_path = convert_glb_to_fbx(glb_path, embed_textures=bool(fbx_embed))
+        except Exception as _e:
+            print("[fbx] conversion failed, serving GLB instead: %r" % _e, flush=True)
+            download_path = glb_path
+    return glb_path, download_path
+
+
+def _free_vram():
+    """Stop the server (exit 42) so run_server.sh frees all GPU VRAM."""
+    import threading
+    threading.Timer(1.5, lambda: os._exit(42)).start()
+    return ("Freeing VRAM: the server is stopping to release all GPU "
+            "memory. Refresh this page (F5) in a few seconds for the "
+            "reload page.")
+
+
+def _gpu_stats():
+    """Live GPU utilization + VRAM (whole-card totals, via nvidia-smi)."""
+    import subprocess
+    try:
+        out = subprocess.run(
+            ['nvidia-smi',
+             '--query-gpu=utilization.gpu,memory.used,memory.total',
+             '--format=csv,noheader,nounits'],
+            capture_output=True, text=True, timeout=4).stdout.strip()
+        util, used, total = [p.strip() for p in out.split(',')[:3]]
+        used_gb, total_gb = float(used) / 1024.0, float(total) / 1024.0
+        return ("**GPU** %s%%  &nbsp;|&nbsp;  **VRAM** %.1f / %.1f GB  "
+                "(%.1f GB free)" % (util, used_gb, total_gb,
+                                    total_gb - used_gb))
+    except Exception as exc:
+        return "GPU stats unavailable (%s)" % type(exc).__name__
 
 
 with gr.Blocks(delete_cache=(600, 600)) as demo:
@@ -521,15 +581,28 @@ with gr.Blocks(delete_cache=(600, 600)) as demo:
     * Click Extract GLB to export and download the generated GLB file if you're satisfied with the result. Otherwise, try another time.
     """)
     
+    _notice = os.environ.get('TRELLIS2_SERVER_NOTICE', '')
+    if _notice:
+        gr.Markdown(_notice)
+
     with gr.Row():
         with gr.Column(scale=1, min_width=360):
+            with gr.Accordion(label="GPU", open=True):
+                gpu_stats = gr.Markdown("GPU stats loading...")
+                gpu_timer = gr.Timer(3.0)
+                gr.Markdown("Free **all** GPU VRAM for another "
+                            "application -- the server stops and this "
+                            "page becomes a reload page.")
+                free_vram_btn = gr.Button("Free VRAM (stop server)", variant="stop")
+                _vram_status = gr.Markdown("")
+
             image_prompt = gr.Image(label="Image Prompt", format="png", image_mode="RGBA", type="pil", height=400)
             
             resolution = gr.Radio(["512", "1024", "1536"], label="Resolution", value="1024")
             seed = gr.Slider(0, MAX_SEED, label="Seed", value=0, step=1)
             randomize_seed = gr.Checkbox(label="Randomize Seed", value=True)
-            decimation_target = gr.Slider(100000, 1000000, label="Decimation Target", value=500000, step=10000)
-            texture_size = gr.Slider(1024, 4096, label="Texture Size", value=2048, step=1024)
+            decimation_target = gr.Slider(100000, 3000000, label="Decimation Target (higher = more detail)", value=1000000, step=100000)
+            texture_size = gr.Slider(1024, 4096, label="Texture Size", value=4096, step=1024)
             
             generate_btn = gr.Button("Generate")
                 
@@ -557,10 +630,12 @@ with gr.Blocks(delete_cache=(600, 600)) as demo:
             with gr.Walkthrough(selected=0) as walkthrough:
                 with gr.Step("Preview", id=0):
                     preview_output = gr.HTML(empty_html, label="3D Asset Preview", show_label=True, container=True)
-                    extract_btn = gr.Button("Extract GLB")
+                    export_format = gr.Radio(["GLB", "FBX"], value="GLB", label="Download format")
+                    fbx_embed = gr.Checkbox(value=True, label="Embed textures in FBX (off: textures in a separate folder)")
+                    extract_btn = gr.Button("Extract")
                 with gr.Step("Extract", id=1):
                     glb_output = gr.Model3D(label="Extracted GLB", height=724, show_label=True, display_mode="solid", clear_color=(0.25, 0.25, 0.25, 1.0))
-                    download_btn = gr.DownloadButton(label="Download GLB")
+                    download_btn = gr.DownloadButton(label="Download")
                     
         with gr.Column(scale=1, min_width=172):
             examples = gr.Examples(
@@ -580,7 +655,11 @@ with gr.Blocks(delete_cache=(600, 600)) as demo:
 
     # Handlers
     demo.load(start_session)
+    demo.load(_gpu_stats, outputs=[gpu_stats])
     demo.unload(end_session)
+
+    free_vram_btn.click(_free_vram, outputs=[_vram_status], api_name="free_vram")
+    gpu_timer.tick(_gpu_stats, outputs=[gpu_stats], queue=False, show_progress="hidden", api_name="gpu_stats")
     
     image_prompt.upload(
         preprocess_image,
@@ -609,7 +688,7 @@ with gr.Blocks(delete_cache=(600, 600)) as demo:
         lambda: gr.Walkthrough(selected=1), outputs=walkthrough
     ).then(
         extract_glb,
-        inputs=[output_buf, decimation_target, texture_size],
+        inputs=[output_buf, decimation_target, texture_size, export_format, fbx_embed],
         outputs=[glb_output, download_btn],
     )
         
